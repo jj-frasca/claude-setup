@@ -39,6 +39,9 @@ fi
 printf '%s' "$FRESH" > "$TOKEN_FILE"
 chmod 600 "$TOKEN_FILE"
 
+EXPIRY_STATE="$REPORTS_DIR/.token-refresh-last-expiry"
+PREV_EXPIRES=$(cat "$EXPIRY_STATE" 2>/dev/null || true)
+
 read -r EXPIRES IS_EXPIRED HAS_REFRESH < <(python3 -c "
 import json, sys, time, datetime
 try:
@@ -63,7 +66,15 @@ elif [[ "$IS_EXPIRED" == "True" ]]; then
   # With the CLI-as-sole-refresher architecture, an expired Keychain token is
   # expected between CLI runs — the CLI refreshes it automatically on next use.
   # Log as "ok" to avoid misleading health signals; expiry is informational only.
-  log_cron "ok" "token_expired expires=$EXPIRES (CLI refreshes on next use, no action needed)"
+  # Expired is normal once, but the same expiry on consecutive runs means no CLI run has
+  # renewed it (2026-10-04: expires=04:55 unchanged across 05:11/07:11/09:11 runs).
+  if [[ "$PREV_EXPIRES" == "$EXPIRES" ]]; then
+    log_cron "error" "token_stale expires=$EXPIRES unchanged since previous run and already expired — CLI has not refreshed it; check that claude -p jobs authenticate from the same Keychain entry"
+    notify_slack "🟠 token-refresh: OAuth expiry $EXPIRES has not moved since the last run and is in the past — token is not being renewed."
+  else
+    log_cron "ok" "token_expired expires=$EXPIRES (CLI refreshes on next use, no action needed)"
+  fi
 else
   log_cron "ok" "expires=$EXPIRES"
 fi
+printf '%s' "$EXPIRES" > "$EXPIRY_STATE"

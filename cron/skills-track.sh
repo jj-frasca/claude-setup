@@ -34,6 +34,26 @@ if [[ ! -f "$USAGE_LOG" ]] && [[ ! -f "$MANIFEST" ]]; then
   exit 0
 fi
 
+# Rotate the usage log: the full file exceeds the Read tool's 256KB limit. Entries older than
+# the 30-day cutoff move to _usage_log.YYYYMM.jsonl archives (nothing is deleted).
+if [[ -n "$CUTOFF" && -f "$USAGE_LOG" ]]; then
+  OLD_TMP="$USAGE_LOG.old.$$"
+  NEW_TMP="$USAGE_LOG.new.$$"
+  awk -v cutoff="$CUTOFF" '
+    match($0, /"ts":"[0-9-]+/) { d = substr($0, RSTART + 6, RLENGTH - 6) }
+    { print > ((d != "" && d < cutoff) ? old : new) }
+  ' old="$OLD_TMP" new="$NEW_TMP" "$USAGE_LOG" 2>/dev/null || true
+  if [[ -s "$OLD_TMP" ]]; then
+    while IFS= read -r line; do
+      month=$(printf '%s' "$line" | sed -n 's/.*"ts":"\([0-9]\{4\}\)-\([0-9]\{2\}\).*/\1\2/p')
+      printf '%s\n' "$line" >> "${USAGE_LOG%.jsonl}.${month:-unknown}.jsonl"
+    done < "$OLD_TMP"
+    [[ -f "$NEW_TMP" ]] || : > "$NEW_TMP"
+    mv "$NEW_TMP" "$USAGE_LOG"
+  fi
+  rm -f "$OLD_TMP" "$NEW_TMP"
+fi
+
 PROMPT="You are analyzing Claude Code skill and tool usage to update the preferred skills reference file.
 
 Today is $TODAY. Analyze the 30-day period from $CUTOFF to today.
@@ -43,7 +63,7 @@ Data sources:
 - Skills manifest: $MANIFEST
 
 Your task:
-1. Read both files using the Read tool
+1. Read both files using the Read tool (if the usage log is still too large, Read it with offset/limit from the end)
 2. From the usage log, count tool usage frequency by tool name and by file extension (from the 'file' field)
 3. From the manifest, check which skills are 'active' vs 'inactive' and their last-used patterns
 4. Identify skills going inactive (not used in 14+ days based on usage log)
