@@ -9,7 +9,7 @@ disable-model-invocation: true
 ## Process
 
 1. Read `~/.claude/skills/_manifest.json`
-2. Read `~/.claude/skills/_usage_log.jsonl` (last 30 days)
+2. Read the last 200 lines of `~/.claude/skills/_usage_log.jsonl` via `tail -n 200` (never Read the whole file; it exceeds the Read token limit)
 3. Read `~/.claude/_session_logs/index.jsonl` for session metadata.
    For recent sessions: read the transcript JSONL files to identify patterns.
 4. For each skill: assess recency and outcome patterns.
