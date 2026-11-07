@@ -8,6 +8,7 @@ JOB="qf-codex"
 REPO="/Users/joefrasca/claude-work/quantforge-codex"
 CHARTER="$REPO/.claude/CODEX_CHARTER.md"
 STATE="$REPO/.claude/CODEX_RUNNING_STATE.md"
+MISSION_FILE="/Users/joefrasca/claude-work/QUANTFORGE_MISSION.md"
 REPORTS_DIR="$HOME/.claude/_reports"
 LEDGER="$REPORTS_DIR/qf-codex-ledger.jsonl"
 LOCK="/tmp/qf-codex.lock"
@@ -155,6 +156,22 @@ read -r -d '' PROMPT <<PROMPT_EOF || true
 You are QuantForge's autonomous full peer, session $SESSION_N for ISO week $RUN_WEEK.
 Nobody is watching and nobody will answer questions.
 
+Joe's latest mission directive (2026-11-05): finding credible alpha is the goal.
+After fixing red infrastructure/CI and recovering owned interrupted work, prioritize measured
+out-of-sample, after-cost strategy evidence over isolated hypothetical hardening. Begin with the
+current research/paper scorecard and identify the biggest demonstrated obstacle to discovering
+or honestly evaluating an edge. Choose one bounded, economically motivated research or production
+evaluation task that addresses it and deliver a concrete result. A negative result is useful;
+an attractive in-sample statistic alone is not success. Record the hypothesis, comparison,
+selection/trial accounting, untouched evaluation geometry, costs, and acceptance criteria BEFORE
+new experiments. Existing frozen cohorts and timing roots must remain frozen; no redraws,
+retries, threshold weakening, fabricated evidence, paid resources, or real-money actions.
+Use the governing ADRs and independent research review before adopting a new experiment.
+Report whether evidence actually improved the alpha case and the next concrete experiment.
+After the required startup reads, read $MISSION_FILE for the current concrete priority.
+Reread that mission file after each green publication before choosing the next task. Check
+existing receipts before acting: never duplicate a completed study or revive a frozen cohort.
+
 Before any other action, read these files completely in order:
 1. .claude/CODEX_CHARTER.md
 2. .claude/CODEX_RUNNING_STATE.md
@@ -260,6 +277,10 @@ RISK=""
 if [[ -n "$RISK" ]]; then
   printf '[%s] ALARM:%s\n' "$JOB" "$RISK" | tee -a "$RUN_LOG"
   notify "🚨 QuantForge Codex ended with:$RISK · branch $BRANCH · $RUN_LOG"
+elif [[ "$STATUS" == "limit_hit" ]]; then
+  notify "⚠️ QuantForge Codex stopped at the ChatGPT usage limit after $((DURATION / 60))m, $COMMITS commit(s). Work is clean and pushed; see the log for the reset time · $RUN_LOG"
+elif [[ "$STATUS" != "completed" ]]; then
+  notify "🚨 QuantForge Codex: $STATUS (exit $EXIT_CODE) after $((DURATION / 60))m, $COMMITS commit(s). Work is clean and pushed · $RUN_LOG"
 else
   notify "✅ QuantForge Codex: $STATUS after $((DURATION / 60))m, $COMMITS commit(s), clean and pushed · $RUN_LOG"
 fi

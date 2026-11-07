@@ -1,29 +1,27 @@
 # Preferred Skills & Tool Patterns
-_Auto-updated 2026-10-16 by skills-track.sh_
+_Auto-updated 2026-11-06 by skills-track.sh_
 
 ## Most-Used Tools (Last 30 Days)
-- Edit: 521 uses
-- Write: 88 uses
+- Write: 18 uses
+- Edit: 11 uses
 
 ## Top File Types Touched
-- .md: 256 edits
-- .py: 148 edits
-- .tsx: 124 edits
-- .ts: 36 edits
-- .sh: 13 edits
+- .md: 23 edits
+- .py: 4 edits
+- .yml: 2 edits
 
 ## Proactively Suggest
 - skill-builder: user describes a recurring pain point → propose a new skill
 - skill-auditor: after 10+ new log entries or weekly → audit manifest and usage
-- frontend-verify: sustained .tsx edit volume (124 in window) suggests UI changes going unverified in-browser
-- ship: cron autonomous sessions (e.g. qf-autonomous) are generating uncommitted diffs — fits ship's commit/PR workflow
-- code-review: heavy backend .py churn (148 edits) is a good fit for pre-landing review
+- code-review: backend test .py edits (test_pbo, test_experiment_manifest) and CI workflow changes fit pre-landing review
+- ship: quantforge autonomous session edits (ADRs, findings, tests, workflow) fit the commit/PR workflow
+- spec: heavy ADR/FINDING authoring (ADR-414..416) suggests pre-registered work benefits from a precise spec first
 
 ## Watch List (Inactive >14 Days)
-- skill-builder: last used 2026-05-27 (~142 days inactive)
-- skill-auditor: last used 2026-05-27 (~142 days inactive)
+- skill-builder: last used 2026-05-27 (~163 days inactive)
+- skill-auditor: last used 2026-05-27 (~163 days inactive)
 
 ## Notes
-- Log: 609 entries (2026-09-22 to 2026-10-16), 72 sessions; only Edit/Write are logged, no Skill invocations recorded.
-- Activity is back-loaded: none 09-16 to 09-21, peak on 09-23; ~1 entry/day since 10-05 (the daily preferred_skills.md rewrite).
-- Manifest tags skill-builder and skill-auditor "active" (last_audited 2026-05-27) but no use is logged — stale per the 14-day demote rule.
+- Log: 29 entries (2026-10-07 to 2026-11-06), 16 sessions; only Edit/Write are logged, no Skill invocations recorded.
+- 14 of 29 entries are the daily preferred_skills.md rewrite; it stopped after 2026-10-20 and there are no entries 10-21 to 11-05 (cron skills-track shows ✗).
+- Manifest still tags both skills "active" (last_audited 2026-05-27) despite no logged use — stale per the 14-day demote rule.
