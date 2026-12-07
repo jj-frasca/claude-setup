@@ -19,6 +19,7 @@ RUN_WEEK="$(date +%G-W%V)"
 RUN_LOG="$REPORTS_DIR/qf-codex-$(date +%Y%m%d-%H%M).log"
 
 mkdir -p "$REPORTS_DIR"
+# shellcheck disable=SC1090
 [[ -f "$ENV_FILE" ]] && source "$ENV_FILE"
 
 QFC_WEEKLY_RUN_BUDGET="${QFC_WEEKLY_RUN_BUDGET:-35}"
@@ -216,32 +217,16 @@ START_SECONDS="$(date +%s)"
 START_HEAD="$(git -C "$REPO" rev-parse HEAD)"
 printf '[%s] starting %s on %s\n' "$JOB" "$RUN_TS" "$BRANCH" | tee -a "$RUN_LOG"
 
-CODEX_ARGS=(exec -C "$REPO" --approve-for-me --color never)
-[[ -n "$QFC_MODEL" ]] && CODEX_ARGS+=(-m "$QFC_MODEL")
-codex "${CODEX_ARGS[@]}" "$PROMPT" >> "$RUN_LOG" 2>&1 &
+SESSION_RESULT="${RUN_LOG%.log}.result.json"
+SUPERVISOR="$(dirname "${BASH_SOURCE[0]}")/autonomy_session.py"
+python3 "$SUPERVISOR" --provider codex --repo "$REPO" --seconds "$QFC_MAX_SECONDS" \
+  --model "$QFC_MODEL" --prompt "$PROMPT" --result "$SESSION_RESULT" >> "$RUN_LOG" 2>&1 &
 CODEX_PID=$!
 /usr/bin/caffeinate -i -s -w "$CODEX_PID" &
 CAFFEINATE_PID=$!
 
-(
-  while kill -0 "$CODEX_PID" 2>/dev/null; do
-    if [[ $(( $(date +%s) - START_SECONDS )) -ge "$QFC_MAX_SECONDS" ]]; then
-      printf '[%s] watchdog exceeded %ss; terminating PID %s\n' \
-        "$JOB" "$QFC_MAX_SECONDS" "$CODEX_PID" >> "$RUN_LOG"
-      kill -TERM "$CODEX_PID" 2>/dev/null || true
-      sleep 20
-      kill -KILL "$CODEX_PID" 2>/dev/null || true
-      break
-    fi
-    sleep 30
-  done
-) &
-WATCHDOG_PID=$!
-
 wait "$CODEX_PID"
 EXIT_CODE=$?
-kill "$WATCHDOG_PID" 2>/dev/null || true
-wait "$WATCHDOG_PID" 2>/dev/null || true
 kill "$CAFFEINATE_PID" 2>/dev/null || true
 wait "$CAFFEINATE_PID" 2>/dev/null || true
 
@@ -249,26 +234,12 @@ DURATION=$(( $(date +%s) - START_SECONDS ))
 COMMITS="$(git -C "$REPO" rev-list --count "$START_HEAD..HEAD" 2>/dev/null || printf '0')"
 DIRTY="$(git -C "$REPO" status --porcelain | awk 'END { print NR + 0 }')"
 UNPUSHED="$(git -C "$REPO" rev-list --count origin/master..HEAD 2>/dev/null || printf '0')"
-TOKENS="$(awk '
-  /^tokens used$/ {
-    if (getline > 0) {
-      gsub(/,/, "")
-      if ($0 ~ /^[0-9]+$/) total = $0
-    }
-  }
-  END { print total + 0 }
-' "$RUN_LOG")"
+TOKENS="$(jq -Rs '[split("\n")[] | fromjson? | select(.type == "turn.completed") | .usage | (.input_tokens // 0) + (.output_tokens // 0)] | add // 0' "$RUN_LOG")"
 
-if tail -20 "$RUN_LOG" 2>/dev/null \
-  | grep -qiE "(you.?ve )?hit (your )?(usage|session) limit|usage limit reached|quota exhausted|resets at"; then
-  STATUS="limit_hit"
-elif [[ "$EXIT_CODE" -eq 0 ]]; then
-  STATUS="completed"
-else
-  STATUS="failed"
-fi
+STATUS="$(jq -r '.status // "failed"' "$SESSION_RESULT" 2>/dev/null || printf 'failed')"
+STOP_REASON="$(jq -r '.detail // "missing supervisor receipt"' "$SESSION_RESULT" 2>/dev/null || printf 'missing supervisor receipt')"
 
-DETAIL="branch=$BRANCH; unpushed=$UNPUSHED; log=$RUN_LOG"
+DETAIL="branch=$BRANCH; unpushed=$UNPUSHED; stop=$STOP_REASON; log=$RUN_LOG"
 ledger "$STATUS" "$DURATION" "$EXIT_CODE" "$COMMITS" "$DIRTY" true "$DETAIL" "$TOKENS"
 
 RISK=""

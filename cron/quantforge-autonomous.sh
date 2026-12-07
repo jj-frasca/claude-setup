@@ -14,6 +14,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=cron-env.sh
+# shellcheck disable=SC1091
 source "$SCRIPT_DIR/cron-env.sh"
 
 JOB="qf-autonomous"
@@ -29,11 +30,12 @@ RUN_LOG="$REPORTS_DIR/qf-autonomous-$(date +%Y%m%d-%H%M).log"
 # Joe's instruction is to USE THE WHOLE BUDGET — these caps exist only to stop the
 # week's quota being burned Mon/Tue leaving Wed-Sun dead, not to hold usage back.
 # The in-session retro pass (charter §6) is expected to RAISE these if quota goes unused.
+# shellcheck disable=SC1091
 [[ -f "$HOME/.claude/.qf-autonomous.env" ]] && source "$HOME/.claude/.qf-autonomous.env"
 
 QF_WEEKLY_RUN_BUDGET="${QF_WEEKLY_RUN_BUDGET:-21}"   # sessions per ISO week (35 slots exist)
 QF_DAILY_RUN_CAP="${QF_DAILY_RUN_CAP:-3}"            # sessions per calendar day (5 slots exist)
-QF_MAX_SECONDS="${QF_MAX_SECONDS:-17400}"            # 4h50m — dead before the next slot fires
+QF_MAX_SECONDS="${QF_MAX_SECONDS:-13800}"            # 3h50m, below the shortest calendar gap
 # 2026-12-06: Joe's directive reversed to "opus and fable only, no sonnet". Opus verified
 # working on this account; Fable 5.2 still errors "requires usage credits" (exit 1), so it
 # cannot be primary or fallback yet -- pointing either at it would just fail. Both slots are
@@ -45,8 +47,10 @@ QF_ENABLED="${QF_ENABLED:-1}"
 QF_DRY_RUN="${QF_DRY_RUN:-0}"                        # 1 = run guards, print prompt, skip claude
 
 ledger() {  # ledger <status> <detail> [duration_s] [exit_code]
-  printf '{"ts":"%s","date":"%s","week":"%s","status":"%s","detail":"%s","duration_s":%s,"exit":%s}\n' \
-    "$RUN_TS" "$(date +%F)" "$(date +%G-W%V)" "$1" "$2" "${3:-0}" "${4:-0}" >> "$LEDGER"
+  jq -cn --arg ts "$RUN_TS" --arg date "$(date +%F)" --arg week "$(date +%G-W%V)" \
+    --arg status "$1" --arg detail "$2" --argjson duration "${3:-0}" \
+    --argjson code "${4:-0}" --argjson consumed "${5:-false}" \
+    '{ts:$ts,date:$date,week:$week,status:$status,detail:$detail,duration_s:$duration,exit:$code,consumed:$consumed}' >> "$LEDGER"
 }
 
 finish() {  # finish <status> <detail> <slack-msg> [duration] [exit]
@@ -88,7 +92,7 @@ fi
 count_ledger() {  # count_ledger <json-fragment>
   [[ -f "$LEDGER" ]] || { echo 0; return; }
   local n
-  n=$(grep -F "$1" "$LEDGER" 2>/dev/null | grep -cF '"status":"ran"' 2>/dev/null | tr -cd '0-9')
+  n=$(grep -F "$1" "$LEDGER" 2>/dev/null | grep -cE '"status":"ran"|"consumed":true' 2>/dev/null | tr -cd '0-9')
   echo "${n:-0}"
 }
 RUNS_TODAY=$(count_ledger "\"date\":\"$(date +%F)\"")
@@ -153,56 +157,11 @@ trap 'rm -f "$LOCK"' EXIT
 
 cd "$REPO" || finish "failed" "repo not found: $REPO" "🤖 QuantForge autonomous: repo missing."
 
-# ── clean start ──────────────────────────────────────────────────────────────
-# Recurring failure (ledger 2026-08-18 shows dirty=19/5/1): a session killed mid-work by the 5h
-# limit leaves an uncommitted tree, and the NEXT session inherits it — unable to tell its own work
-# from the corpse, it commits the leftovers or works around them. On 2026-08-18 a killed session
-# left TWO complete, tested ADRs (035 + 036) uncommitted; they were nearly lost. Give every session
-# a CLEAN tree by first preserving any leftovers to a rescue branch pushed to GitHub — visible,
-# backed up, and reviewable as a PR, unlike a local stash that is invisible and easy to forget.
-#
-# Safety, in order:
-#   - The leftovers are COMMITTED to a throwaway rescue branch and pushed, then the tree is reset to
-#     the branch it was on — nothing is destroyed, and the rescue branch on GitHub is the recovery
-#     path (open a PR, cherry-pick, or delete after review). A local stash is kept as a belt-and-
-#     suspenders fallback if the push fails (offline).
-#   - A dead session's PUSHED commits are already safe on origin; only the uncommitted working tree
-#     is captured here.
-#   - Only runs when NO peer claude session is live (PEER_PIDS empty). By this point the lock was
-#     either absent (prior session exited cleanly) or stale-stolen (prior session is dead), so the
-#     only possible live writer is an interactive peer — exactly what PEER_PIDS catches. A peer's
-#     dirty tree is work-in-progress we must never touch.
-if [[ -z "$PEER_PIDS" ]]; then
-  DIRTY_AT_START=$(git -C "$REPO" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
-  if [[ "$DIRTY_AT_START" -gt 0 ]]; then
-    CUR_BRANCH=$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || echo master)
-    RESCUE_BRANCH="rescue/qf-$(date +%Y%m%d-%H%M%S)"
-    RESCUED=""
-    # `checkout -b` carries the uncommitted changes onto a brand-new branch (no conflict from HEAD),
-    # then `add -A` + commit captures them as a real commit — inherently safe: the work survives in
-    # git even if the push later fails. A parallel stash belt covers the rare case checkout -b fails.
-    git -C "$REPO" stash push -u -m "qf-autonomous clean-start belt $RUN_TS" >>"$RUN_LOG" 2>&1 && STASHED=1 || STASHED=0
-    git -C "$REPO" stash apply >>"$RUN_LOG" 2>&1 || true  # re-dirty the tree to move it onto the branch
-    if git -C "$REPO" checkout -b "$RESCUE_BRANCH" >>"$RUN_LOG" 2>&1 \
-       && git -C "$REPO" add -A >>"$RUN_LOG" 2>&1 \
-       && git -C "$REPO" commit -q -m "rescue: uncommitted leftovers from a killed session $RUN_TS" >>"$RUN_LOG" 2>&1; then
-      if git -C "$REPO" push -q origin "$RESCUE_BRANCH" >>"$RUN_LOG" 2>&1; then
-        RESCUED="pushed branch $RESCUE_BRANCH"
-        [[ "$STASHED" == 1 ]] && git -C "$REPO" stash drop >>"$RUN_LOG" 2>&1 || true  # safe on origin
-      else
-        RESCUED="committed locally to $RESCUE_BRANCH (push failed — stash belt kept too)"
-      fi
-    fi
-    # Return to a CLEAN checkout of the original branch for this session to work on.
-    git -C "$REPO" checkout -f "$CUR_BRANCH" >>"$RUN_LOG" 2>&1 || true
-    if [[ -n "$RESCUED" ]]; then
-      log_cron "$JOB" "clean_start" "rescued $DIRTY_AT_START leftover file(s): $RESCUED"
-      notify_slack "🧹 QuantForge autonomous: rescued $DIRTY_AT_START uncommitted file(s) from a prior killed session — $RESCUED. Review + PR or delete."
-    fi
-  fi
-fi
+DIRTY_AT_START=$(git -C "$REPO" status --porcelain | awk 'END { print NR + 0 }')
+# Preserve interrupted work in place; the agent must recover it without stashing,
+# broad staging, rescue commits, branch changes or forced checkout.
 
-SESSION_N=$(( $(count_ledger '"status":"ran"') + 1 ))
+SESSION_N=$(( $(count_ledger '') + 1 ))
 
 read -r -d '' PROMPT <<PROMPT_EOF
 You are an autonomous QuantForge session. Nobody is watching and nobody will answer you.
@@ -214,6 +173,11 @@ $RUNS_WEEK this week (weekly budget $QF_WEEKLY_RUN_BUDGET).
 FIRST, read these two files completely, in this order, before any other action:
   1. .claude/RUNNING_STATE.md   — what happened before you; assume you remember nothing
   2. .claude/AUTONOMY_CHARTER.md — your standing authority, hard limits, and operating loop
+
+Read /Users/joefrasca/claude-work/QUANTFORGE_MISSION.md next. It is the current
+research priority for both agents. This run inherited $DIRTY_AT_START dirty path(s):
+recover owned work in place, leaving peer work alone. Never stash, broadly stage,
+create rescue commits or force-checkout to obtain a clean tree.
 
 Then follow the charter. It tells you what to work on, what you may decide on your own,
 what you must never do, how to keep RUNNING_STATE.md current, and the retro pass to run
@@ -243,47 +207,23 @@ fi
 echo "[$JOB] session #$SESSION_N starting $RUN_TS (today $RUNS_TODAY/$QF_DAILY_RUN_CAP, week $RUNS_WEEK/$QF_WEEKLY_RUN_BUDGET)" | tee -a "$RUN_LOG"
 START=$(date +%s)
 
-CLAUDE_ARGS=(-p "$PROMPT" --permission-mode bypassPermissions)
-[[ -n "$QF_MODEL" ]] && CLAUDE_ARGS+=(--model "$QF_MODEL")
-[[ -n "$QF_FALLBACK_MODEL" ]] && CLAUDE_ARGS+=(--fallback-model "$QF_FALLBACK_MODEL")
-
-claude "${CLAUDE_ARGS[@]}" >>"$RUN_LOG" 2>&1 &
+SESSION_RESULT="${RUN_LOG%.log}.result.json"
+python3 "$SCRIPT_DIR/autonomy_session.py" --provider claude --repo "$REPO" \
+  --seconds "$QF_MAX_SECONDS" --model "$QF_MODEL" --fallback "$QF_FALLBACK_MODEL" \
+  --prompt "$PROMPT" --result "$SESSION_RESULT" >> "$RUN_LOG" 2>&1 &
 CLAUDE_PID=$!
-
-# Watchdog: no `timeout` binary on this machine, so poll and kill on overrun.
-( while kill -0 "$CLAUDE_PID" 2>/dev/null; do
-    [[ $(( $(date +%s) - START )) -ge $QF_MAX_SECONDS ]] && {
-      echo "[$JOB] watchdog: exceeded ${QF_MAX_SECONDS}s, terminating" >> "$RUN_LOG"
-      kill -TERM "$CLAUDE_PID" 2>/dev/null; sleep 20; kill -KILL "$CLAUDE_PID" 2>/dev/null; break; }
-    sleep 60
-  done ) &
-WATCHDOG_PID=$!
-
+/usr/bin/caffeinate -i -s -w "$CLAUDE_PID" &
+CAFFEINATE_PID=$!
 wait "$CLAUDE_PID"; EXIT_CODE=$?
-kill "$WATCHDOG_PID" 2>/dev/null
+kill "$CAFFEINATE_PID" 2>/dev/null || true
+wait "$CAFFEINATE_PID" 2>/dev/null || true
 DURATION=$(( $(date +%s) - START ))
 MINS=$(( DURATION / 60 ))
 
-# ── classify ─────────────────────────────────────────────────────────────────
-# Hitting the session limit is the EXPECTED end state here, not a failure.
-#
-# Two bugs fixed 2026-08-18 after session #1 was reported as "⚠️ exited 1" instead of
-# "⏳ hit session limit":
-#   1. The CLI's actual wording is "You've hit your session limit · resets 11am". The old
-#      pattern had "usage limit" and "rate limit" but not "session limit", so it never matched.
-#   2. The pattern was matched against the WHOLE log — which is the agent's own transcript.
-#      A session that merely *discusses* rate limiting (session #2 spent hours fixing a
-#      yfinance YFRateLimitError outage) would be misreported as quota-exhausted. The limit
-#      notice is always the last thing written, so only the tail is searched, and the pattern
-#      now requires the CLI's own phrasing rather than the bare words.
-if tail -5 "$RUN_LOG" 2>/dev/null \
-  | grep -qiE "hit your (session|usage) limit|(session|usage) limit reached|limit reached ·|resets [0-9]+(am|pm)"; then
-  OUTCOME="limit_hit"; ICON="⏳"; WORD="ran ${MINS}m, hit session limit (expected)"
-elif [[ $EXIT_CODE -eq 0 ]]; then
-  OUTCOME="ran"; ICON="✅"; WORD="completed cleanly after ${MINS}m"
-else
-  OUTCOME="ran"; ICON="⚠️"; WORD="exited ${EXIT_CODE} after ${MINS}m"
-fi
+OUTCOME="$(jq -r '.status // "failed"' "$SESSION_RESULT" 2>/dev/null || printf 'failed')"
+STOP_REASON="$(jq -r '.detail // "missing supervisor receipt"' "$SESSION_RESULT" 2>/dev/null || printf 'missing supervisor receipt')"
+ICON="⚠️"
+WORD="$OUTCOME after ${MINS}m: $STOP_REASON"
 
 COMMITS=$(git -C "$REPO" log --oneline --since="@$START" 2>/dev/null | wc -l | tr -d ' ')
 DIRTY=$(git -C "$REPO" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
@@ -295,7 +235,7 @@ RISK=""
 [[ "$DIRTY" -gt 0 ]] && RISK="$RISK · ⚠️ ${DIRTY} file(s) left UNCOMMITTED"
 [[ "$UNPUSHED" -gt 0 ]] && RISK="$RISK · ⚠️ ${UNPUSHED} commit(s) UNPUSHED"
 
-ledger "ran" "$OUTCOME; ${COMMITS} commit(s); dirty=${DIRTY}; unpushed=${UNPUSHED}" "$DURATION" "$EXIT_CODE"
+ledger "$OUTCOME" "$STOP_REASON; ${COMMITS} commit(s); dirty=${DIRTY}; unpushed=${UNPUSHED}" "$DURATION" "$EXIT_CODE" true
 log_cron "$JOB" "$OUTCOME" "session #$SESSION_N ${MINS}m ${COMMITS} commits dirty=${DIRTY} unpushed=${UNPUSHED}"
 notify_slack "$ICON QuantForge autonomous #$SESSION_N: $WORD · ${COMMITS} commit(s) · budget $((RUNS_WEEK+1))/$QF_WEEKLY_RUN_BUDGET this week${RISK} · log: $RUN_LOG"
 
