@@ -70,7 +70,7 @@ Return ONLY the JSON summary at the end, nothing else."
 
 RESPONSE=$(run_claude "$REPORTS_DIR/cron-memory-err.log" \
   "$PROMPT" \
-  --model sonnet \
+  --model opus \
   --allowedTools "Read,Write,Edit,Bash" \
   --output-format json \
   --no-session-persistence \
@@ -100,6 +100,23 @@ echo "[$JOB] Done. $FILES file(s) scanned, $MERGES merge(s). Cost: \$$COST (${EL
 
 # Prune backups older than 7 days
 find "$REPORTS_DIR" -maxdepth 1 -name "memory-backup-*" -type d -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+
+# Cap unbounded logs (2026-12-06): cloudflared.log had reached 552 MB -- it is append-only for the
+# lifetime of a tunnel process that has run since August, so nothing ever truncated it. Truncate
+# in place (`: >`) rather than deleting: the tunnel holds an open write fd, so an unlinked file
+# would keep growing invisibly while the freed space never returns. Keep the tail for debugging.
+for big in "$REPORTS_DIR"/cloudflared.log "$REPORTS_DIR"/cron-quantforge-monitor.log; do
+  [[ -f "$big" ]] || continue
+  size=$(stat -f %z "$big" 2>/dev/null || echo 0)
+  if [[ "$size" -gt 52428800 ]]; then  # 50 MB
+    tail -c 5242880 "$big" > "$big.tail" 2>/dev/null && cat "$big.tail" > "$big" && rm -f "$big.tail"
+    echo "[$JOB] truncated $(basename "$big") (was $(( size / 1048576 )) MB, kept last 5 MB)"
+  fi
+done
+
+# Prune per-run agent logs older than 30 days (qf-codex/qf-autonomous runs, a few MB each).
+find "$REPORTS_DIR" -maxdepth 1 -name "qf-codex-*.log" -mtime +30 -delete 2>/dev/null || true
+find "$REPORTS_DIR" -maxdepth 1 -name "qf-autonomous-*.log" -mtime +30 -delete 2>/dev/null || true
 
 SLACK_MSG="🧠 Memory [$TODAY]: $FILES file(s) scanned, $MERGES merge(s). Cost: \$$COST · ${ELAPSED}s"
 notify_slack "$SLACK_MSG"
