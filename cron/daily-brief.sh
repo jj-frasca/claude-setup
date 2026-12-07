@@ -152,7 +152,7 @@ FACTS:
 EOF
 
 BRIEF=$(cat "$FACTS" | claude -p "$BRIEF_PROMPT
-$(cat "$FACTS")" --model sonnet 2>>"$REPORTS_DIR/daily-brief-error.log")
+$(cat "$FACTS")" --model opus 2>>"$REPORTS_DIR/daily-brief-error.log")
 
 if [[ -z "$BRIEF" ]]; then
   # Never send a silent or empty brief — a missing email reads as "nothing to report", which is a lie.
