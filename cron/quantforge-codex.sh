@@ -220,7 +220,8 @@ printf '[%s] starting %s on %s\n' "$JOB" "$RUN_TS" "$BRANCH" | tee -a "$RUN_LOG"
 SESSION_RESULT="${RUN_LOG%.log}.result.json"
 SUPERVISOR="$(dirname "${BASH_SOURCE[0]}")/autonomy_session.py"
 python3 "$SUPERVISOR" --provider codex --repo "$REPO" --seconds "$QFC_MAX_SECONDS" \
-  --model "$QFC_MODEL" --prompt "$PROMPT" --result "$SESSION_RESULT" >> "$RUN_LOG" 2>&1 &
+  --model "$QFC_MODEL" --prompt "$PROMPT" --result "$SESSION_RESULT" \
+  --state "$REPORTS_DIR/qf-codex-session.json" >> "$RUN_LOG" 2>&1 &
 CODEX_PID=$!
 /usr/bin/caffeinate -i -s -w "$CODEX_PID" &
 CAFFEINATE_PID=$!
@@ -234,13 +235,14 @@ DURATION=$(( $(date +%s) - START_SECONDS ))
 COMMITS="$(git -C "$REPO" rev-list --count "$START_HEAD..HEAD" 2>/dev/null || printf '0')"
 DIRTY="$(git -C "$REPO" status --porcelain | awk 'END { print NR + 0 }')"
 UNPUSHED="$(git -C "$REPO" rev-list --count origin/master..HEAD 2>/dev/null || printf '0')"
-TOKENS="$(jq -Rs '[split("\n")[] | fromjson? | select(.type == "turn.completed") | .usage | (.input_tokens // 0) + (.output_tokens // 0)] | add // 0' "$RUN_LOG")"
+TOKENS="$(jq '.tokens // null' "$SESSION_RESULT" 2>/dev/null || printf 'null')"
+CONSUMED="$(jq -r '.work_started // false' "$SESSION_RESULT" 2>/dev/null || printf 'false')"
 
 STATUS="$(jq -r '.status // "failed"' "$SESSION_RESULT" 2>/dev/null || printf 'failed')"
 STOP_REASON="$(jq -r '.detail // "missing supervisor receipt"' "$SESSION_RESULT" 2>/dev/null || printf 'missing supervisor receipt')"
 
 DETAIL="branch=$BRANCH; unpushed=$UNPUSHED; stop=$STOP_REASON; log=$RUN_LOG"
-ledger "$STATUS" "$DURATION" "$EXIT_CODE" "$COMMITS" "$DIRTY" true "$DETAIL" "$TOKENS"
+ledger "$STATUS" "$DURATION" "$EXIT_CODE" "$COMMITS" "$DIRTY" "$CONSUMED" "$DETAIL" "$TOKENS"
 
 RISK=""
 [[ "$DIRTY" -gt 0 ]] && RISK="$RISK DIRTY=$DIRTY"
@@ -248,8 +250,8 @@ RISK=""
 if [[ -n "$RISK" ]]; then
   printf '[%s] ALARM:%s\n' "$JOB" "$RISK" | tee -a "$RUN_LOG"
   notify "🚨 QuantForge Codex ended with:$RISK · branch $BRANCH · $RUN_LOG"
-elif [[ "$STATUS" == "limit_hit" ]]; then
-  notify "⚠️ QuantForge Codex stopped at the ChatGPT usage limit after $((DURATION / 60))m, $COMMITS commit(s). Work is clean and pushed; see the log for the reset time · $RUN_LOG"
+elif [[ "$STATUS" == "limit_hit" || "$STATUS" == "cooling_down" ]]; then
+  notify "⚠️ QuantForge Codex subscription usage limit: $STATUS after $((DURATION / 60))m. $STOP_REASON · $RUN_LOG"
 elif [[ "$STATUS" != "completed" ]]; then
   notify "🚨 QuantForge Codex: $STATUS (exit $EXIT_CODE) after $((DURATION / 60))m, $COMMITS commit(s). Work is clean and pushed · $RUN_LOG"
 else

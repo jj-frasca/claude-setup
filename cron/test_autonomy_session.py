@@ -1,4 +1,6 @@
+import datetime as dt
 import importlib.util
+import json
 import subprocess
 import tempfile
 import unittest
@@ -149,6 +151,87 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
         )
         self.assertTrue(result[-1])
         self.assertNotEqual(result[0], 0)
+
+    def test_codex_reset_clock_preserves_boundary_grace(self):
+        now = (
+            dt.datetime.now()
+            .astimezone()
+            .replace(hour=15, minute=0, second=5, microsecond=0)
+        )
+        reset = module.reset_time("try again at 3:00 PM.", now.timestamp())
+        self.assertEqual(reset, now.replace(second=0).timestamp() + 90)
+
+    def test_structured_claude_reset_is_authoritative(self):
+        message = json.dumps(
+            {"api_error_params": {"rate_limit_info": {"resetsAt": 2000000000}}}
+        )
+        self.assertEqual(module.reset_time(message, 1999999900), 2000000090)
+
+    def test_overnight_reset_rolls_to_next_day_but_stale_time_is_unknown(self):
+        now = (
+            dt.datetime.now()
+            .astimezone()
+            .replace(hour=23, minute=0, second=0, microsecond=0)
+        )
+        expected = (now + dt.timedelta(days=1)).replace(hour=1).timestamp() + 90
+        self.assertEqual(
+            module.reset_time("try again at 1:00 AM", now.timestamp()), expected
+        )
+        self.assertIsNone(module.reset_time("try again at 3:00 PM", now.timestamp()))
+
+    def test_cooldown_never_calls_cli(self):
+        import time
+
+        args = self.args()
+        args.state = self.repo / "session.json"
+        args.state.write_text(
+            json.dumps(
+                {
+                    "status": "limit_hit",
+                    "session_id": "owned-thread",
+                    "resume_after": time.time() + 600,
+                }
+            )
+        )
+        with patch.object(module, "run_turn") as run:
+            result = module.supervise(args)
+        self.assertEqual(result[0], "cooling_down")
+        run.assert_not_called()
+
+    def test_next_window_resumes_saved_session_with_current_prompt(self):
+        args = self.args()
+        args.state = self.repo / "session.json"
+        args.state.write_text(
+            json.dumps(
+                {"status": "limit_hit", "session_id": "owned-thread", "resume_after": 1}
+            )
+        )
+        with patch.object(
+            module,
+            "run_turn",
+            return_value=(
+                0,
+                "owned-thread",
+                "AUTONOMY_BLOCKED: input | input arrival",
+                "",
+                False,
+            ),
+        ) as run:
+            module.supervise(args)
+        cmd = run.call_args.args[0]
+        self.assertIn("resume", cmd)
+        self.assertEqual(cmd[cmd.index("resume") + 1], "owned-thread")
+        self.assertEqual(cmd[-1], "work")
+
+    def test_quota_failure_does_not_claim_zero_tokens(self):
+        args = self.args()
+        with patch.object(
+            module,
+            "run_turn",
+            return_value=(1, "owned-thread", "", "You've hit your usage limit", False),
+        ):
+            module.supervise(args)
+        self.assertIsNone(args.runtime["tokens"])
 
 
 if __name__ == "__main__":

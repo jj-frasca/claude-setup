@@ -7,6 +7,16 @@ or two unproductive continuations. Failed CLI calls are not automatically retrie
 Ledgers and per-run `.result.json` receipts record the stop reason. HEAD movement
 can include upstream arrivals; commit counters are not authored research output.
 
+Quota receipts also retain the exact session ID and a reported reset time in
+`~/.claude/_reports/qf-{codex,autonomous}-session.json`. An early calendar start
+waits without a CLI request or consuming a run slot. After a reported reset plus
+90 seconds of grace, the health monitor attempts one recovery within its normal
+15-minute polling interval. The next window resumes that session with the current
+mission prompt. Unknown reset times retain the normal calendar schedule; ambiguous
+past clock times are not treated as a known next-day reset. Usage for interrupted
+turns is `null` (unknown), never a measured zero. Historical zero-token ledger rows
+from quota-cutoff runs are unmeasured; their original records were not rewritten.
+
 `com.jjfrasca.quantforge-scheduler-health` runs `autonomy_health.py --watch` under
 `caffeinate -s`. Every 15 minutes it checks both jobs. After 15 minutes of grace,
 it attempts each missed calendar slot once, without killing a running job or

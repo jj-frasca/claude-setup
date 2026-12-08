@@ -1,9 +1,11 @@
 """Continue unattended CLI sessions, preserving identity and explicit stop reasons."""
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -42,12 +44,43 @@ def fingerprint(repo):
     return hashlib.sha256(repr((head, changed)).encode()).hexdigest()
 
 
-def command(args, session, first):
+def reset_time(diagnostics, now):
+    for line in diagnostics.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        epoch = (
+            (event.get("api_error_params") or {})
+            .get("rate_limit_info", {})
+            .get("resetsAt")
+        )
+        if isinstance(epoch, (int, float)) and epoch >= now - 300:
+            return epoch + 90
+    match = re.search(
+        r"try again at (\d{1,2}):(\d{2})\s*([AP]M)", diagnostics, re.IGNORECASE
+    )
+    if not match:
+        return None
+    local = dt.datetime.fromtimestamp(now).astimezone()
+    hour, minute, period = match.groups()
+    hour = int(hour) % 12 + (12 if period.upper() == "PM" else 0)
+    reset = local.replace(hour=hour, minute=int(minute), second=0, microsecond=0)
+    if reset.timestamp() < now - 300:
+        reset += dt.timedelta(days=1)
+        if reset.timestamp() - now > 6 * 3600:
+            return None
+    return reset.timestamp() + 90
+
+
+def command(args, session, first, resume=None):
+    if resume is None:
+        resume = not first
     if args.provider == "codex":
         cmd = ["codex", "exec", "-C", str(args.repo), "--approve-for-me", "--json"]
         if args.model:
             cmd += ["-m", args.model]
-        if not first:
+        if resume:
             cmd += ["resume", session]
     else:
         cmd = [
@@ -62,7 +95,7 @@ def command(args, session, first):
             cmd += ["--model", args.model]
         if args.fallback:
             cmd += ["--fallback-model", args.fallback]
-        cmd += ["--session-id" if first else "--resume", session, "-p"]
+        cmd += ["--resume" if resume else "--session-id", session, "-p"]
     return cmd + [args.prompt if first else CONTINUE]
 
 
@@ -76,7 +109,8 @@ def terminate(child):
             child.wait()
 
 
-def run_turn(cmd, repo, deadline):
+def run_turn(cmd, repo, deadline, metrics=None):
+    metrics = metrics if metrics is not None else {}
     child = subprocess.Popen(
         cmd,
         cwd=repo,
@@ -121,10 +155,24 @@ def run_turn(cmd, repo, deadline):
                         except ValueError:
                             tail.append(line[-4000:])
                             continue
-                        if event.get("type") in ("error", "turn.failed") or (
-                            event.get("type") == "result" and event.get("is_error")
+                        if (
+                            event.get("type") in ("error", "turn.failed")
+                            or (event.get("type") == "result" and event.get("is_error"))
+                            or event.get("is_api_error_message")
                         ):
                             tail.append(line[-4000:])
+                        if event.get("type") in ("item.started", "item.completed") or (
+                            event.get("type") == "assistant"
+                            and not event.get("is_api_error_message")
+                        ):
+                            metrics["work_started"] = True
+                        if event.get("type") == "turn.completed" and event.get("usage"):
+                            usage = event["usage"]
+                            metrics["tokens"] = (
+                                (metrics.get("tokens") or 0)
+                                + usage.get("input_tokens", 0)
+                                + usage.get("output_tokens", 0)
+                            )
                         if event.get("type") == "thread.started":
                             session = event.get("thread_id")
                         if event.get("type") == "result":
@@ -149,17 +197,45 @@ def run_turn(cmd, repo, deadline):
 
 def supervise(args):
     deadline = time.monotonic() + args.seconds
-    session = str(uuid.uuid4()) if args.provider == "claude" else None
+    state_path = getattr(args, "state", None)
+    state = (
+        json.loads(state_path.read_text()) if state_path and state_path.exists() else {}
+    )
+    args.runtime = {"tokens": None, "work_started": False, "resume_after": None}
+    resuming = state.get("status") in (
+        "limit_hit",
+        "window_elapsed",
+        "cooling_down",
+    ) and bool(state.get("session_id"))
+    session = (
+        state.get("session_id")
+        if resuming
+        else (str(uuid.uuid4()) if args.provider == "claude" else None)
+    )
+    args.runtime["session_id"] = session
+    if state.get("resume_after") and state["resume_after"] > time.time():
+        args.runtime["resume_after"] = state["resume_after"]
+        return (
+            "cooling_down",
+            76,
+            0,
+            "Subscription reset has not arrived; no CLI request made",
+        )
     turns, unchanged = 0, 0
     before = fingerprint(args.repo)
     while True:
         code, observed, final, tail, timed_out = run_turn(
-            command(args, session, turns == 0), args.repo, deadline
+            command(args, session, turns == 0, resume=resuming or turns > 0),
+            args.repo,
+            deadline,
+            args.runtime,
         )
         turns += 1
         session = observed or session
+        args.runtime["session_id"] = session
         text = tail.lower()
         if timed_out:
+            args.runtime["tokens"] = None
             return "window_elapsed", 124, turns, "Scheduled work window elapsed"
         if any(
             term in text
@@ -185,12 +261,15 @@ def supervise(args):
                 '"usage_limit_reached"',
             )
         ):
+            args.runtime["tokens"] = None
+            args.runtime["resume_after"] = reset_time(tail, time.time())
             return "limit_hit", 76, turns, "Subscription usage limit; wait for reset"
         if (
             code
             or '"is_error":true' in tail.replace(" ", "")
             or '"type":"turn.failed"' in tail.replace(" ", "")
         ):
+            args.runtime["tokens"] = None
             return "failed", code or 1, turns, "CLI failed; no automatic failure retry"
         for line in final.splitlines():
             if (
@@ -228,6 +307,7 @@ def main():
     parser.add_argument("--model", default="")
     parser.add_argument("--fallback", default="")
     parser.add_argument("--result", type=Path, required=True)
+    parser.add_argument("--state", type=Path)
     args = parser.parse_args()
     try:
         status, code, turns, detail = supervise(args)
@@ -238,8 +318,18 @@ def main():
             0,
             f"Supervisor error: {type(error).__name__}: {error}",
         )
-    receipt = {"status": status, "exit_code": code, "turns": turns, "detail": detail}
+    receipt = {
+        **getattr(args, "runtime", {}),
+        "status": status,
+        "exit_code": code,
+        "turns": turns,
+        "detail": detail,
+    }
     args.result.write_text(json.dumps(receipt) + "\n")
+    if args.state:
+        temporary = args.state.with_suffix(".tmp")
+        temporary.write_text(json.dumps(receipt) + "\n")
+        temporary.replace(args.state)
     print(f"[autonomy] {json.dumps(receipt)}", flush=True)
     return code
 

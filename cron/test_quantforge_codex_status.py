@@ -33,7 +33,7 @@ class QuantForgeCodexStatusTest(unittest.TestCase):
 
     def test_only_completed_clean_runs_report_success(self) -> None:
         self.assertTrue(self.notification("completed").startswith("✅"))
-        for status in ("failed", "limit_hit", "blocked", "auth_required", "stalled", "window_elapsed"):
+        for status in ("failed", "limit_hit", "blocked", "auth_required", "stalled", "window_elapsed", "cooling_down"):
             with self.subTest(status=status):
                 self.assertFalse(self.notification(status).startswith("✅"))
 

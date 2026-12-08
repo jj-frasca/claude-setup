@@ -210,7 +210,8 @@ START=$(date +%s)
 SESSION_RESULT="${RUN_LOG%.log}.result.json"
 python3 "$SCRIPT_DIR/autonomy_session.py" --provider claude --repo "$REPO" \
   --seconds "$QF_MAX_SECONDS" --model "$QF_MODEL" --fallback "$QF_FALLBACK_MODEL" \
-  --prompt "$PROMPT" --result "$SESSION_RESULT" >> "$RUN_LOG" 2>&1 &
+  --prompt "$PROMPT" --result "$SESSION_RESULT" \
+  --state "$REPORTS_DIR/qf-autonomous-session.json" >> "$RUN_LOG" 2>&1 &
 CLAUDE_PID=$!
 /usr/bin/caffeinate -i -s -w "$CLAUDE_PID" &
 CAFFEINATE_PID=$!
@@ -235,7 +236,8 @@ RISK=""
 [[ "$DIRTY" -gt 0 ]] && RISK="$RISK · ⚠️ ${DIRTY} file(s) left UNCOMMITTED"
 [[ "$UNPUSHED" -gt 0 ]] && RISK="$RISK · ⚠️ ${UNPUSHED} commit(s) UNPUSHED"
 
-ledger "$OUTCOME" "$STOP_REASON; ${COMMITS} commit(s); dirty=${DIRTY}; unpushed=${UNPUSHED}" "$DURATION" "$EXIT_CODE" true
+CONSUMED="$(jq -r '.work_started // false' "$SESSION_RESULT" 2>/dev/null || printf 'false')"
+ledger "$OUTCOME" "$STOP_REASON; ${COMMITS} commit(s); dirty=${DIRTY}; unpushed=${UNPUSHED}" "$DURATION" "$EXIT_CODE" "$CONSUMED"
 log_cron "$JOB" "$OUTCOME" "session #$SESSION_N ${MINS}m ${COMMITS} commits dirty=${DIRTY} unpushed=${UNPUSHED}"
 notify_slack "$ICON QuantForge autonomous #$SESSION_N: $WORD · ${COMMITS} commit(s) · budget $((RUNS_WEEK+1))/$QF_WEEKLY_RUN_BUDGET this week${RISK} · log: $RUN_LOG"
 

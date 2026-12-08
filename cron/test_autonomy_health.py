@@ -84,6 +84,35 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(self.inspect()["status"], "waiting_for_slot")
         self.assertEqual(self.runner.call_count, 1)
 
+    def test_quota_reset_is_recovered_once_without_waiting_for_calendar(self):
+        self.ledger.write_text(
+            json.dumps({"timestamp": "2026-12-06T05:00:00Z", "status": "limit_hit"})
+        )
+        state = self.ledger.with_name("session.json")
+        state.write_text(
+            json.dumps(
+                {"status": "limit_hit", "resume_after": self.now.timestamp() - 60}
+            )
+        )
+        first = health.inspect_job(
+            self.plist,
+            self.ledger,
+            self.attempts,
+            self.now,
+            self.runner,
+            state_path=state,
+        )
+        second = health.inspect_job(
+            self.plist,
+            self.ledger,
+            self.attempts,
+            self.now,
+            self.runner,
+            state_path=state,
+        )
+        self.assertEqual(first["status"], "recovery_started")
+        self.assertEqual(second["status"], "missed_slot")
+
 
 if __name__ == "__main__":
     unittest.main()

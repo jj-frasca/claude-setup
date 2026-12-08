@@ -27,7 +27,9 @@ def latest_slot(schedule, now):
     return max(candidates)
 
 
-def inspect_job(plist_path, ledger_path, attempts, now, runner=subprocess.run):
+def inspect_job(
+    plist_path, ledger_path, attempts, now, runner=subprocess.run, state_path=None
+):
     config = plistlib.loads(plist_path.read_bytes())
     label = config["Label"]
     target = f"gui/{os.getuid()}/{label}"
@@ -40,6 +42,17 @@ def inspect_job(plist_path, ledger_path, attempts, now, runner=subprocess.run):
     if isinstance(schedule, dict):
         schedule = [schedule]
     slot = latest_slot(schedule, now)
+    state_path = state_path or ledger_path.with_name(
+        ledger_path.name.replace("-ledger.jsonl", "-session.json")
+    )
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    reset = (
+        state.get("resume_after")
+        if state.get("status") in ("limit_hit", "cooling_down")
+        else None
+    )
+    if reset and now.timestamp() < reset:
+        return {"label": label, "status": "cooling_down", "resume_after": reset}
     row = None
     if ledger_path.exists():
         for line in reversed(ledger_path.read_text().splitlines()):
@@ -56,16 +69,16 @@ def inspect_job(plist_path, ledger_path, attempts, now, runner=subprocess.run):
         else None
     )
     status = row.get("status", "unknown") if row else "no_runs"
-    if last and last >= slot:
+    if not reset and last and last >= slot:
         return {
             "label": label,
             "status": status,
             "last_run": last.isoformat(),
             "detail": row.get("detail", ""),
         }
-    if (now - slot).total_seconds() < 900:
+    if not reset and (now - slot).total_seconds() < 900:
         return {"label": label, "status": "waiting_for_slot"}
-    key = f"{label}:{slot.isoformat()}"
+    key = f"{label}:quota:{reset}" if reset else f"{label}:{slot.isoformat()}"
     if key in attempts:
         return {
             "label": label,
