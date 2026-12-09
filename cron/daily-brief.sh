@@ -179,26 +179,43 @@ if [[ "${BRIEF_DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
-# Gmail first, Slack as a REAL fallback delivery (not just a failure ping).
+# Slack is the PRIMARY channel; email is opt-in via BRIEF_EMAIL=1.
 #
-# 2026-12-08: gws's Google OAuth grant keeps expiring on a ~7-day cadence because the Cloud
-# consent screen is still in "Testing" publishing status, which caps refresh-token lifetime at
-# 7 days regardless of use. That is a Console-only setting; no agent can fix it, and it had
-# silently killed the brief for most of Nov/Dec. Slack has its own webhook credential that does
-# NOT expire, so the brief now still ARRIVES when Gmail is dead instead of being a lost day.
-# The sent-marker is set on EITHER channel succeeding, so the 11:00 retry slot stays a no-op.
-if gws gmail +send --to "$TO" --subject "$SUBJECT" --body "$(cat "$BODY")" >/dev/null 2>>"$REPORTS_DIR/daily-brief-error.log"; then
-  date +%s > "$SENT"
-  log_cron "$JOB" "ok" "sent to $TO: $SUBJECT"
-elif [[ -n "${SLACK_WEBHOOK_URL:-}" ]] \
-  && notify_slack "📋 *$SUBJECT*
-_(delivered via Slack — Gmail/gws auth is expired; run \`gws auth login\`, and publish the
-consent screen to production at console.cloud.google.com to stop the 7-day recurrence)_
+# 2026-12-09: inverted after the error log showed 110 identical
+# `Gmail auth failed: Failed to get token` entries and ZERO other failure modes. It was never a
+# timeout or a flaky network -- gws's Google OAuth refresh token expires on a hard ~7-day cadence
+# because the Cloud consent screen is still in "Testing" publishing status. That is a Console-only
+# setting, so re-authing by hand just restarts the 7-day clock, and the brief was a lost day every
+# time it ran down. Slack's webhook credential does not expire at all and has delivered reliably,
+# so it becomes the channel the brief actually depends on.
+#
+# Email is NOT deleted -- if the consent screen is ever published to production (or a Gmail App
+# Password + SMTP is wired instead, which also does not expire), set BRIEF_EMAIL=1 and it resumes
+# as a second copy. Its failure can no longer cost a delivery either way.
+DELIVERED=0
+
+if notify_slack "📋 *$SUBJECT*
 
 $(cat "$BODY")"; then
-  date +%s > "$SENT"
-  log_cron "$JOB" "ok" "gmail failed; delivered via Slack: $SUBJECT"
-else
-  log_cron "$JOB" "failed" "both gmail and Slack delivery failed — body at $BODY"
-  notify_slack "📧 QuantForge daily brief FAILED on BOTH channels. Body saved at $BODY"
+  DELIVERED=1
+  CHANNEL="slack"
 fi
+
+if [[ "${BRIEF_EMAIL:-0}" == "1" ]]; then
+  if gws gmail +send --to "$TO" --subject "$SUBJECT" --body "$(cat "$BODY")" \
+      >/dev/null 2>>"$REPORTS_DIR/daily-brief-error.log"; then
+    DELIVERED=1
+    CHANNEL="${CHANNEL:+$CHANNEL+}email"
+  else
+    # Opportunistic only: a dead Gmail token is now a footnote, not a failed brief.
+    log_cron "$JOB" "degraded" "BRIEF_EMAIL=1 but gmail send failed; Slack copy stands"
+  fi
+fi
+
+if [[ "$DELIVERED" == "1" ]]; then
+  date +%s > "$SENT"
+  log_cron "$JOB" "ok" "delivered via $CHANNEL: $SUBJECT"
+else
+  log_cron "$JOB" "failed" "no channel delivered — body at $BODY"
+fi
+
