@@ -8,6 +8,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/cron-env.sh"
 
 JOB="skills-track"
+# Once-per-day success marker + multi-slot retry (added 2026-12-08).
+#
+# All three maintenance jobs fired at 03:00-03:30 local, INSIDE the window of the autonomous
+# session that starts at 02:30 and can run 4h50m. That session legitimately consumes the whole
+# rate-limit budget (Joe's standing instruction), so these jobs were reliably starved and logged
+# hard "error" rows -- noise that also masked real failures. They now record success for the day
+# and their plists carry later slots, so a rate-limited early attempt is retried instead of lost.
+# Same pattern daily-brief.sh already proved.
+DONE_MARKER="$REPORTS_DIR/${JOB}-done-$(date +%Y%m%d).marker"
+if [[ -f "$DONE_MARKER" ]]; then
+  log_cron "$JOB" "skipped" "already completed today"
+  exit 0
+fi
 USAGE_LOG="$HOME/.claude/skills/_usage_log.jsonl"
 MANIFEST="$CLAUDE_WORK/skills/_manifest.json"
 PREFERRED_SKILLS_FILE="$CLAUDE_WORK/rules/preferred_skills.md"
@@ -143,4 +156,5 @@ echo "[$JOB] Updated: $PREFERRED_SKILLS_FILE"
 
 SLACK_MSG="🛠 Skills [$TODAY]: preferred_skills.md updated. $ACTIVE active, $WATCH watch. Top: $TOP_TOOL ($TOP_EXT). Cost: \$$COST · ${ELAPSED}s"
 notify_slack "$SLACK_MSG"
+date +%s > "$DONE_MARKER"
 log_cron "$JOB" "ok" "active=$ACTIVE watchlist=$WATCH top=$TOP_TOOL cost=$COST"

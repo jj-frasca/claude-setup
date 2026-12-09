@@ -9,6 +9,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/cron-env.sh"
 
 JOB="self-heal"
+# Once-per-day success marker + multi-slot retry (added 2026-12-08).
+#
+# All three maintenance jobs fired at 03:00-03:30 local, INSIDE the window of the autonomous
+# session that starts at 02:30 and can run 4h50m. That session legitimately consumes the whole
+# rate-limit budget (Joe's standing instruction), so these jobs were reliably starved and logged
+# hard "error" rows -- noise that also masked real failures. They now record success for the day
+# and their plists carry later slots, so a rate-limited early attempt is retried instead of lost.
+# Same pattern daily-brief.sh already proved.
+DONE_MARKER="$REPORTS_DIR/${JOB}-done-$(date +%Y%m%d).marker"
+if [[ -f "$DONE_MARKER" ]]; then
+  log_cron "$JOB" "skipped" "already completed today"
+  exit 0
+fi
 SESSION_INDEX="$HOME/.claude/_session_logs/index.jsonl"
 
 # Runs at 3 AM to review the day that just ended. Before 07:00 local, analyze
@@ -304,5 +317,6 @@ $APPLIED_LINES
 $FLAGGED_LINES"
 
 notify_slack "$SLACK_MSG"
+date +%s > "$DONE_MARKER"
 log_cron "$JOB" "ok" "issues=$ISSUE_COUNT auto=$AUTO_COUNT applied=${APPLIED_COUNT:-0} cost=$COST_FMT"
 echo "[$JOB] Complete."

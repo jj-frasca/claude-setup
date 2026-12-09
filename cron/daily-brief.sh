@@ -179,10 +179,26 @@ if [[ "${BRIEF_DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
+# Gmail first, Slack as a REAL fallback delivery (not just a failure ping).
+#
+# 2026-12-08: gws's Google OAuth grant keeps expiring on a ~7-day cadence because the Cloud
+# consent screen is still in "Testing" publishing status, which caps refresh-token lifetime at
+# 7 days regardless of use. That is a Console-only setting; no agent can fix it, and it had
+# silently killed the brief for most of Nov/Dec. Slack has its own webhook credential that does
+# NOT expire, so the brief now still ARRIVES when Gmail is dead instead of being a lost day.
+# The sent-marker is set on EITHER channel succeeding, so the 11:00 retry slot stays a no-op.
 if gws gmail +send --to "$TO" --subject "$SUBJECT" --body "$(cat "$BODY")" >/dev/null 2>>"$REPORTS_DIR/daily-brief-error.log"; then
   date +%s > "$SENT"
   log_cron "$JOB" "ok" "sent to $TO: $SUBJECT"
+elif [[ -n "${SLACK_WEBHOOK_URL:-}" ]] \
+  && notify_slack "📋 *$SUBJECT*
+_(delivered via Slack — Gmail/gws auth is expired; run \`gws auth login\`, and publish the
+consent screen to production at console.cloud.google.com to stop the 7-day recurrence)_
+
+$(cat "$BODY")"; then
+  date +%s > "$SENT"
+  log_cron "$JOB" "ok" "gmail failed; delivered via Slack: $SUBJECT"
 else
-  log_cron "$JOB" "failed" "gws gmail send failed — see daily-brief-error.log"
-  notify_slack "📧 QuantForge daily brief FAILED to send. Body saved at $BODY"
+  log_cron "$JOB" "failed" "both gmail and Slack delivery failed — body at $BODY"
+  notify_slack "📧 QuantForge daily brief FAILED on BOTH channels. Body saved at $BODY"
 fi
